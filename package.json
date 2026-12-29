@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": false,
   "engines": {
-    "node": ">=24"
+    "node": ">=20.9.0"
   },
   "repository": {
     "type": "git",
@@ -11,9 +11,9 @@
   },
   "homepage": "https://github.com/yashbidasaria/agenttrace",
   "scripts": {
-    "dev": "next dev --port 3333",
+    "dev": "next dev --hostname 127.0.0.1 --port 3333",
     "build": "next build",
-    "start": "next start --port 3333",
+    "start": "next start --hostname 127.0.0.1 --port 3333",
     "lint": "eslint",
     "test": "vitest run",
     "cli": "tsx src/cli.ts"

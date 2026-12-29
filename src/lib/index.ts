@@ -1,7 +1,16 @@
-import { parseTraceText } from "./parse";
+import { estimateUsd, rateForModel } from "./cost";
 import { flattenNested, nestSpans, summarizeTrace } from "./nest";
-import { estimateUsd } from "./cost";
+import { parseTraceText } from "./parse";
 import type { Span } from "./types";
+import { spanKey } from "./types";
 
-export { parseTraceText, nestSpans, flattenNested, summarizeTrace, estimateUsd };
+export {
+  estimateUsd,
+  flattenNested,
+  nestSpans,
+  parseTraceText,
+  rateForModel,
+  spanKey,
+  summarizeTrace,
+};
 export type { Span };

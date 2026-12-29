@@ -9,6 +9,6 @@ const cli = path.join(root, "src", "cli.ts");
 const child = spawn(process.execPath, [tsx, cli, ...process.argv.slice(2)], {
   stdio: "inherit",
   cwd: process.cwd(),
-  env: process.env,
+  env: { ...process.env, AGENTTRACE_ROOT: root },
 });
 child.on("exit", (code) => process.exit(code ?? 0));

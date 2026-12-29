@@ -16,9 +16,11 @@ export type SpanAttributes = {
   tokensIn?: number;
   tokensOut?: number;
   usd?: number;
+  usdApproximate?: boolean;
   toolName?: string;
   args?: unknown;
   output?: unknown;
+  prompt?: unknown;
   error?: string;
   promptHash?: string;
   responseHash?: string;
@@ -60,3 +62,7 @@ export type ParsedTraceFile = {
   spans: Span[];
   warnings: string[];
 };
+
+export function spanKey(span: Pick<Span, "traceId" | "id">): string {
+  return `${span.traceId}:${span.id}`;
+}

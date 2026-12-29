@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatDuration, formatTokens, formatUsd } from "@/lib/cost";
 import { filterWithAncestors, flattenNested, nestSpans, summarizeTrace } from "@/lib/nest";
 import { parseTraceText } from "@/lib/parse";
+import { spanKey } from "@/lib/types";
 import type { NestedSpan, Span, TraceSummary } from "@/lib/types";
 
 const KIND_CLASS: Record<string, string> = {
@@ -29,45 +30,70 @@ type Filter = "all" | "llm" | "tool" | "error";
 export function TraceWorkbench({
   initialSpans = [],
   initialSource = "sample",
+  initialWarnings = [],
+  initialLive = true,
 }: {
   initialSpans?: Span[];
   initialSource?: string;
+  initialWarnings?: string[];
+  initialLive?: boolean;
 }) {
   const [spans, setSpans] = useState<Span[]>(initialSpans);
   const [source, setSource] = useState(initialSource);
-  const [selectedId, setSelectedId] = useState<string | null>(initialSpans[0]?.id ?? null);
+  const [warnings, setWarnings] = useState<string[]>(initialWarnings);
+  const [selectedKey, setSelectedKey] = useState<string | null>(
+    initialSpans[0] ? spanKey(initialSpans[0]) : null,
+  );
   const [activeTraceId, setActiveTraceId] = useState<string | null>(initialSpans[0]?.traceId ?? null);
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
-  const [live, setLive] = useState(false);
+  const [live, setLive] = useState(initialLive);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
 
-  const loadSpans = useCallback((next: Span[], nextSource: string) => {
-    setSpans(next);
-    setSource(nextSource);
-    setSelectedId(next[0]?.id ?? null);
-    setActiveTraceId(next[0]?.traceId ?? null);
-    setError(next.length ? null : "No spans in this file.");
-  }, []);
+  const applySpans = useCallback(
+    (next: Span[], nextSource: string, nextWarnings: string[] | undefined, preserve: boolean) => {
+      setSpans(next);
+      setSource(nextSource);
+      setWarnings(nextWarnings ?? []);
+      setSelectedKey((prev) => {
+        if (preserve && prev && next.some((s) => spanKey(s) === prev)) return prev;
+        return next[0] ? spanKey(next[0]) : null;
+      });
+      setActiveTraceId((prev) => {
+        if (preserve && prev && next.some((s) => s.traceId === prev)) return prev;
+        return next[0]?.traceId ?? null;
+      });
+      setError(next.length ? null : "No spans in this file.");
+    },
+    [],
+  );
 
-  const loadFromServer = useCallback(async () => {
-    try {
-      const res = await fetch("/api/v1/traces", { cache: "no-store" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as { spans: Span[]; source: string };
-      loadSpans(data.spans ?? [], data.source ?? "server");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "failed to load traces");
-    }
-  }, [loadSpans]);
+  const loadFromServer = useCallback(
+    async (preserve: boolean) => {
+      try {
+        const res = await fetch("/api/v1/traces", { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as { spans: Span[]; source: string; warnings?: string[] };
+        applySpans(data.spans ?? [], data.source ?? "server", data.warnings, preserve);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "failed to load traces");
+      }
+    },
+    [applySpans],
+  );
 
   useEffect(() => {
     if (!live) return;
-    const id = window.setInterval(() => {
-      void loadFromServer();
-    }, 1500);
-    return () => window.clearInterval(id);
+    const tick = () => {
+      void loadFromServer(true);
+    };
+    const immediate = window.setTimeout(tick, 0);
+    const id = window.setInterval(tick, 1500);
+    return () => {
+      window.clearTimeout(immediate);
+      window.clearInterval(id);
+    };
   }, [live, loadFromServer]);
 
   const traces = useMemo(() => {
@@ -79,9 +105,10 @@ export function TraceWorkbench({
     return Object.entries(grouped).map(([id, list]) => summarizeTrace(id, list));
   }, [spans]);
 
-  const selectedTraceId = activeTraceId && traces.some((t) => t.traceId === activeTraceId)
-    ? activeTraceId
-    : traces[0]?.traceId;
+  const selectedTraceId =
+    activeTraceId && traces.some((t) => t.traceId === activeTraceId)
+      ? activeTraceId
+      : traces[0]?.traceId;
   const activeSpans = useMemo(
     () => spans.filter((s) => s.traceId === selectedTraceId),
     [spans, selectedTraceId],
@@ -102,21 +129,45 @@ export function TraceWorkbench({
   }, [rows, filter, query]);
 
   const selected: NestedSpan | Span | undefined =
-    rows.find((r) => r.id === selectedId) ?? activeSpans.find((s) => s.id === selectedId);
+    rows.find((r) => spanKey(r) === selectedKey) ??
+    activeSpans.find((s) => spanKey(s) === selectedKey);
 
   const t0 = summary?.startTime ?? 0;
   const total = Math.max(1, summary?.durationMs ?? 1);
 
+  async function pushFile(text: string, name: string) {
+    const parsed = parseTraceText(text);
+    try {
+      const res = await fetch("/api/v1/ingest?replace=1", {
+        method: "POST",
+        headers: { "content-type": "application/jsonl" },
+        body: text,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { spans: Span[]; source: string; warnings?: string[] };
+        applySpans(data.spans ?? parsed.spans, data.source ?? name, data.warnings ?? parsed.warnings, false);
+        return;
+      }
+    } catch {
+      /* fall through to local parse */
+    }
+    applySpans(parsed.spans, name, parsed.warnings, false);
+  }
+
   async function onFile(file: File) {
     const text = await file.text();
-    const parsed = parseTraceText(text);
-    loadSpans(parsed.spans, file.name);
+    await pushFile(text, file.name);
   }
 
   async function onSample() {
-    const res = await fetch("/api/v1/sample", { cache: "no-store" });
-    const data = (await res.json()) as { spans: Span[]; source: string };
-    loadSpans(data.spans, data.source);
+    try {
+      const res = await fetch("/api/v1/sample", { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { spans: Span[]; source: string; warnings?: string[] };
+      applySpans(data.spans ?? [], data.source ?? "sample", data.warnings, false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "failed to load sample");
+    }
   }
 
   return (
@@ -142,8 +193,11 @@ export function TraceWorkbench({
         <div className="flex flex-1 flex-wrap items-center gap-2">
           <Stat label="spans" value={String(summary?.spanCount ?? 0)} />
           <Stat label="duration" value={summary ? formatDuration(summary.durationMs) : "—"} />
-          <Stat label="tokens" value={summary ? `${formatTokens(summary.tokensIn)} → ${formatTokens(summary.tokensOut)}` : "—"} />
-          <Stat label="cost" value={summary ? formatUsd(summary.usd) : "—"} />
+          <Stat
+            label="tokens"
+            value={summary ? `${formatTokens(summary.tokensIn)} → ${formatTokens(summary.tokensOut)}` : "—"}
+          />
+          <Stat label="cost" value={summary ? `~${formatUsd(summary.usd)}` : "—"} />
           <Stat label="errors" value={String(summary?.errors ?? 0)} warn={(summary?.errors ?? 0) > 0} />
         </div>
         <div className="flex items-center gap-2">
@@ -186,6 +240,9 @@ export function TraceWorkbench({
             ))}
           </select>
         ) : null}
+        <span className="hidden font-mono text-[11px] text-zinc-600 sm:inline">
+          POST /api/v1/ingest
+        </span>
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -204,29 +261,36 @@ export function TraceWorkbench({
       </div>
 
       {error ? <p className="px-5 py-2 text-sm text-rose-300">{error}</p> : null}
+      {warnings.length ? (
+        <p className="px-5 py-2 text-xs text-amber-300/90">
+          {warnings.slice(0, 4).join(" · ")}
+          {warnings.length > 4 ? ` · +${warnings.length - 4} more` : ""}
+        </p>
+      ) : null}
 
       <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[1fr_360px]">
         <div className="min-h-0 overflow-auto p-4">
           <div className="mb-2 flex text-[10px] uppercase tracking-wider text-zinc-600">
-            <span className="w-56 shrink-0">span</span>
+            <span className="w-72 shrink-0">span</span>
             <span className="flex-1">time →</span>
           </div>
           <ul className="space-y-1">
             {visible.map((row) => {
               const left = ((row.startTime - t0) / total) * 100;
               const width = Math.max(0.6, ((row.endTime - row.startTime) / total) * 100);
-              const active = row.id === selectedId;
+              const active = spanKey(row) === selectedKey;
               return (
-                <li key={row.id}>
+                <li key={spanKey(row)}>
                   <button
-                    onClick={() => setSelectedId(row.id)}
+                    onClick={() => setSelectedKey(spanKey(row))}
                     className={`flex w-full items-center gap-2 rounded-md px-1 py-1 text-left ${
                       active ? "bg-white/8" : "hover:bg-white/4"
                     }`}
                   >
                     <span
-                      className="w-56 shrink-0 truncate font-mono text-xs"
+                      className="w-72 shrink-0 truncate font-mono text-xs"
                       style={{ paddingLeft: row.depth * 12 }}
+                      title={row.name}
                     >
                       <span className={`mr-2 text-[10px] uppercase ${KIND_TEXT[row.kind] ?? "text-zinc-400"}`}>
                         {row.kind}
@@ -274,6 +338,12 @@ function Stat({ label, value, warn }: { label: string; value: string; warn?: boo
   );
 }
 
+function statusClass(status: Span["status"]): string {
+  if (status === "error") return "text-rose-300";
+  if (status === "ok") return "text-emerald-300";
+  return "text-zinc-400";
+}
+
 function SpanDetail({ span }: { span?: Span }) {
   if (!span) {
     return <div className="p-5 text-sm text-zinc-500">Select a span.</div>;
@@ -286,7 +356,7 @@ function SpanDetail({ span }: { span?: Span }) {
       <p className="mt-1 font-mono text-xs text-zinc-500">{span.id}</p>
       <dl className="mt-4 grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 text-sm">
         <dt className="text-zinc-500">status</dt>
-        <dd className={span.status === "error" ? "text-rose-300" : "text-emerald-300"}>{span.status}</dd>
+        <dd className={statusClass(span.status)}>{span.status}</dd>
         <dt className="text-zinc-500">duration</dt>
         <dd className="font-mono">{formatDuration(span.endTime - span.startTime)}</dd>
         {attrs.model ? (
@@ -306,23 +376,16 @@ function SpanDetail({ span }: { span?: Span }) {
           {formatTokens(attrs.tokensIn ?? 0)} in / {formatTokens(attrs.tokensOut ?? 0)} out
         </dd>
         <dt className="text-zinc-500">usd</dt>
-        <dd className="font-mono">{formatUsd(attrs.usd ?? 0)}</dd>
-        {attrs.promptHash ? (
-          <>
-            <dt className="text-zinc-500">prompt</dt>
-            <dd className="font-mono text-xs">{attrs.promptHash}</dd>
-          </>
-        ) : null}
-        {attrs.responseHash ? (
-          <>
-            <dt className="text-zinc-500">response</dt>
-            <dd className="font-mono text-xs">{attrs.responseHash}</dd>
-          </>
-        ) : null}
+        <dd className="font-mono">
+          {attrs.usdApproximate ? "~" : ""}
+          {formatUsd(attrs.usd ?? 0)}
+          {attrs.usdApproximate ? " est." : ""}
+        </dd>
       </dl>
       {attrs.error ? (
         <pre className="mt-4 overflow-auto rounded-md bg-rose-950/50 p-3 text-xs text-rose-200">{attrs.error}</pre>
       ) : null}
+      {attrs.prompt !== undefined ? <JsonBlock title="prompt" value={attrs.prompt} /> : null}
       {attrs.args !== undefined ? <JsonBlock title="args" value={attrs.args} /> : null}
       {attrs.output !== undefined ? <JsonBlock title="output" value={attrs.output} /> : null}
     </div>

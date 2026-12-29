@@ -13,6 +13,13 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+function asId(value: unknown): string | undefined {
+  if (typeof value === "string" && value.length > 0) return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "bigint") return String(value);
+  return undefined;
+}
+
 function asNumber(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string" && value.trim() !== "") {
@@ -22,7 +29,7 @@ function asNumber(value: unknown): number | undefined {
   return undefined;
 }
 
-function parseTime(value: unknown): number | undefined {
+export function parseTime(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) {
     if (value > 1e11) return Math.round(value);
     if (value > 1e9) return Math.round(value * 1000);
@@ -74,6 +81,16 @@ function first(record: Record<string, unknown>, keys: string[]): unknown {
   return undefined;
 }
 
+function stringifyPrompt(value: unknown): string | undefined {
+  if (typeof value === "string" && value.length > 0) return value;
+  if (value === undefined || value === null) return undefined;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return undefined;
+  }
+}
+
 export function normalizeSpan(raw: unknown, index: number, warnings: string[]): Span | null {
   const record = asRecord(raw);
   if (!record) {
@@ -83,9 +100,10 @@ export function normalizeSpan(raw: unknown, index: number, warnings: string[]): 
 
   const nestedAttrs = asRecord(record.attributes) ?? asRecord(record.attrs) ?? {};
   const merged: Record<string, unknown> = { ...nestedAttrs, ...record };
-  const id = asString(first(record, ["id", "spanId", "span_id", "run_id"])) ?? `span_${index}`;
-  const traceId = asString(first(record, ["traceId", "trace_id", "trace"])) ?? "trace_default";
-  const parentId = asString(first(record, ["parentId", "parent_id", "parent"])) ?? null;
+  const id = asId(first(record, ["id", "spanId", "span_id", "run_id"])) ?? `span_${index}`;
+  const traceId = asId(first(record, ["traceId", "trace_id", "trace"])) ?? "trace_default";
+  const parentRaw = first(record, ["parentId", "parent_id", "parent"]);
+  const parentId = asId(parentRaw) ?? null;
   const name = asString(first(record, ["name", "span_name"])) ?? id;
   const kind = parseKind(first(record, ["kind", "type", "span_kind"]));
   const error = asString(first(merged, ["error"]));
@@ -118,7 +136,7 @@ export function normalizeSpan(raw: unknown, index: number, warnings: string[]): 
   const tokensIn = asNumber(first(merged, ["tokensIn", "tokens_in", "input_tokens", "prompt_tokens"]));
   const tokensOut = asNumber(first(merged, ["tokensOut", "tokens_out", "output_tokens", "completion_tokens"]));
   const model = asString(first(merged, ["model"]));
-  const usd = estimateUsd({
+  const cost = estimateUsd({
     model,
     tokensIn,
     tokensOut,
@@ -127,11 +145,13 @@ export function normalizeSpan(raw: unknown, index: number, warnings: string[]): 
 
   const prompt = first(merged, ["prompt", "input"]);
   const response = first(merged, ["response", "completion"]);
+  const promptText = stringifyPrompt(prompt);
+  const responseText = typeof response === "string" ? response : undefined;
 
   return {
     id,
     traceId,
-    parentId,
+    parentId: parentId === id ? null : parentId,
     name,
     kind,
     startTime,
@@ -142,15 +162,16 @@ export function normalizeSpan(raw: unknown, index: number, warnings: string[]): 
       provider: asString(first(merged, ["provider"])),
       tokensIn,
       tokensOut,
-      usd,
+      usd: cost.usd,
+      usdApproximate: cost.approximate,
       toolName: asString(first(merged, ["toolName", "tool_name", "tool"])),
       args: nestedAttrs.args ?? record.args,
       output: nestedAttrs.output ?? record.output ?? response,
+      prompt: nestedAttrs.prompt ?? record.prompt ?? prompt,
       error,
-      promptHash: asString(first(merged, ["promptHash", "prompt_hash"])) ?? hashText(prompt),
+      promptHash: asString(first(merged, ["promptHash", "prompt_hash"])) ?? hashText(promptText),
       responseHash:
-        asString(first(merged, ["responseHash", "response_hash"])) ??
-        hashText(typeof response === "string" ? response : undefined),
+        asString(first(merged, ["responseHash", "response_hash"])) ?? hashText(responseText),
     },
   };
 }

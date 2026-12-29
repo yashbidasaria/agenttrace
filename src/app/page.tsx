@@ -1,21 +1,33 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
+import { connection } from "next/server";
+import { Suspense } from "react";
 import { TraceWorkbench } from "@/components/TraceWorkbench";
-import { parseTraceText } from "@/lib/parse";
-import type { Span } from "@/lib/types";
+import { defaultTraceFile, ensureDefaultFile } from "@/lib/store";
 
 export default function Home() {
-  const file =
-    process.env.AGENTTRACE_FILE ?? path.join(process.cwd(), "traces/sample-support-agent.jsonl");
-  let initialSpans: Span[] = [];
-  let initialSource = "sample";
-  try {
-    const parsed = parseTraceText(readFileSync(/* turbopackIgnore: true */ file, "utf8"));
-    initialSpans = parsed.spans;
-    initialSource = file;
-  } catch {
-    initialSpans = [];
-    initialSource = "empty";
-  }
-  return <TraceWorkbench initialSpans={initialSpans} initialSource={initialSource} />;
+  return (
+    <Suspense fallback={<TraceFallback />}>
+      <WorkbenchFromStore />
+    </Suspense>
+  );
+}
+
+function TraceFallback() {
+  return (
+    <div className="flex min-h-full flex-1 items-center justify-center bg-[#07080c] text-sm text-zinc-500">
+      Loading traces…
+    </div>
+  );
+}
+
+async function WorkbenchFromStore() {
+  await connection();
+  const current = ensureDefaultFile(defaultTraceFile());
+  return (
+    <TraceWorkbench
+      initialSpans={current.spans}
+      initialSource={current.source}
+      initialWarnings={current.warnings}
+      initialLive={process.env.AGENTTRACE_LIVE !== "0"}
+    />
+  );
 }

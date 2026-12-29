@@ -1,15 +1,11 @@
+import { connection } from "next/server";
 import { NextResponse } from "next/server";
-import path from "node:path";
-import { ensureDefaultFile, getStore } from "@/lib/store";
 import { nestSpans, summarizeTrace } from "@/lib/nest";
-
-
-function defaultFile() {
-  return process.env.AGENTTRACE_FILE ?? path.join(process.cwd(), "traces/sample-support-agent.jsonl");
-}
+import { defaultTraceFile, ensureDefaultFile, resetStore } from "@/lib/store";
 
 export async function GET() {
-  const current = ensureDefaultFile(defaultFile());
+  await connection();
+  const current = ensureDefaultFile(defaultTraceFile());
   const traces: Record<string, ReturnType<typeof summarizeTrace>> = {};
   const grouped: Record<string, typeof current.spans> = {};
   for (const span of current.spans) {
@@ -22,6 +18,7 @@ export async function GET() {
   const first = current.spans[0]?.traceId;
   return NextResponse.json({
     source: current.source,
+    warnings: current.warnings,
     spans: current.spans,
     traces,
     tree: first ? nestSpans(grouped[first] ?? []) : [],
@@ -29,8 +26,7 @@ export async function GET() {
 }
 
 export async function DELETE() {
-  const current = getStore();
-  current.spans = [];
-  current.source = "memory";
+  await connection();
+  resetStore([], "memory");
   return NextResponse.json({ ok: true });
 }

@@ -1,26 +1,28 @@
 /** USD per 1M tokens. Approximate public list prices for demos and missing `usd`. */
 const RATES: Record<string, { in: number; out: number }> = {
-  "gpt-4.1": { in: 2, out: 8 },
-  "gpt-4.1-mini": { in: 0.4, out: 1.6 },
   "gpt-4.1-nano": { in: 0.1, out: 0.4 },
-  "gpt-4o": { in: 2.5, out: 10 },
+  "gpt-4.1-mini": { in: 0.4, out: 1.6 },
+  "gpt-4.1": { in: 2, out: 8 },
   "gpt-4o-mini": { in: 0.15, out: 0.6 },
-  "claude-sonnet-4": { in: 3, out: 15 },
+  "gpt-4o": { in: 2.5, out: 10 },
   "claude-sonnet-4.5": { in: 3, out: 15 },
+  "claude-sonnet-4": { in: 3, out: 15 },
   "claude-haiku-4.5": { in: 1, out: 5 },
-  "grok-4": { in: 3, out: 15 },
   "grok-4.1": { in: 3, out: 15 },
+  "grok-4": { in: 3, out: 15 },
   "llama-3.3-70b": { in: 0.9, out: 0.9 },
 };
 
-const DEFAULT_RATE = { in: 1, out: 5 };
+export const DEFAULT_RATE = { in: 1, out: 5 };
 
-export function rateForModel(model?: string): { in: number; out: number } {
-  if (!model) return DEFAULT_RATE;
+export function rateForModel(model?: string): { in: number; out: number; matched: string | null } {
+  if (!model) return { ...DEFAULT_RATE, matched: null };
   const key = model.toLowerCase().trim();
-  if (RATES[key]) return RATES[key];
-  const hit = Object.keys(RATES).find((k) => key.includes(k));
-  return hit ? RATES[hit] : DEFAULT_RATE;
+  if (RATES[key]) return { ...RATES[key], matched: key };
+  const hit = Object.keys(RATES)
+    .filter((k) => key.includes(k))
+    .sort((a, b) => b.length - a.length)[0];
+  return hit ? { ...RATES[hit], matched: hit } : { ...DEFAULT_RATE, matched: null };
 }
 
 export function estimateUsd(input: {
@@ -28,14 +30,18 @@ export function estimateUsd(input: {
   tokensIn?: number;
   tokensOut?: number;
   usd?: number;
-}): number {
+}): { usd: number; approximate: boolean; matchedModel: string | null } {
   if (typeof input.usd === "number" && Number.isFinite(input.usd)) {
-    return roundUsd(input.usd);
+    return { usd: roundUsd(input.usd), approximate: false, matchedModel: null };
   }
   const rate = rateForModel(input.model);
   const tokensIn = input.tokensIn ?? 0;
   const tokensOut = input.tokensOut ?? 0;
-  return roundUsd((tokensIn * rate.in + tokensOut * rate.out) / 1_000_000);
+  return {
+    usd: roundUsd((tokensIn * rate.in + tokensOut * rate.out) / 1_000_000),
+    approximate: true,
+    matchedModel: rate.matched,
+  };
 }
 
 export function roundUsd(value: number): number {

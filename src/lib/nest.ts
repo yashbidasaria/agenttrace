@@ -1,40 +1,75 @@
 import type { NestedSpan, Span, TraceSummary } from "./types";
+export { spanKey } from "./types";
+
+function normalizedParentId(span: Pick<Span, "id" | "parentId">): string | null {
+  if (!span.parentId || span.parentId === span.id) return null;
+  return span.parentId;
+}
+
+function parentWouldCycle(
+  nodeId: string,
+  parent: NestedSpan,
+  byId: Map<string, NestedSpan>,
+): boolean {
+  const seen = new Set<string>();
+  let cur: NestedSpan | undefined = parent;
+  while (cur) {
+    if (cur.id === nodeId) return true;
+    if (seen.has(cur.id)) return true;
+    seen.add(cur.id);
+    const nextId = normalizedParentId(cur);
+    cur = nextId ? byId.get(nextId) : undefined;
+  }
+  return false;
+}
 
 export function nestSpans(spans: Span[]): NestedSpan[] {
   const byId = new Map<string, NestedSpan>();
   for (const span of spans) {
-    byId.set(span.id, { ...span, children: [], depth: 0 });
+    byId.set(span.id, {
+      ...span,
+      parentId: normalizedParentId(span),
+      children: [],
+      depth: 0,
+    });
   }
 
   const roots: NestedSpan[] = [];
   for (const node of byId.values()) {
     const parent = node.parentId ? byId.get(node.parentId) : undefined;
-    if (parent && parent.id !== node.id) {
+    if (parent && !parentWouldCycle(node.id, parent, byId)) {
       parent.children.push(node);
     } else {
+      if (parent) node.parentId = null;
       roots.push(node);
     }
   }
 
-  const assignDepth = (node: NestedSpan, depth: number) => {
+  const assignDepth = (node: NestedSpan, depth: number, stack: Set<string>) => {
+    if (stack.has(node.id)) return;
     node.depth = depth;
-    node.children.sort((a, b) => a.startTime - b.startTime);
-    for (const child of node.children) assignDepth(child, depth + 1);
+    node.children.sort((a, b) => a.startTime - b.startTime || a.id.localeCompare(b.id));
+    stack.add(node.id);
+    for (const child of node.children) assignDepth(child, depth + 1, stack);
+    stack.delete(node.id);
   };
-  roots.sort((a, b) => a.startTime - b.startTime);
-  for (const root of roots) assignDepth(root, 0);
+  roots.sort((a, b) => a.startTime - b.startTime || a.id.localeCompare(b.id));
+  for (const root of roots) assignDepth(root, 0, new Set());
   return roots;
 }
 
 export function flattenNested(roots: NestedSpan[]): NestedSpan[] {
   const out: NestedSpan[] = [];
-  const walk = (nodes: NestedSpan[]) => {
+  const walk = (nodes: NestedSpan[], stack: Set<string>) => {
     for (const node of nodes) {
+      if (stack.has(node.id)) continue;
       out.push(node);
-      walk(node.children);
+      stack.add(node.id);
+      walk(node.children, stack);
+      stack.delete(node.id);
     }
   };
-  walk(roots);
+  walk(roots, new Set());
   return out;
 }
 
@@ -47,10 +82,14 @@ export function filterWithAncestors(
   for (const row of rows) {
     if (!predicate(row)) continue;
     keep.add(row.id);
-    let parentId = row.parentId;
+    const seen = new Set<string>([row.id]);
+    let parentId = normalizedParentId(row);
     while (parentId) {
+      if (seen.has(parentId)) break;
+      seen.add(parentId);
       keep.add(parentId);
-      parentId = byId.get(parentId)?.parentId ?? null;
+      const parent = byId.get(parentId);
+      parentId = parent ? normalizedParentId(parent) : null;
     }
   }
   return rows.filter((row) => keep.has(row.id));
