@@ -7,6 +7,7 @@ function help() {
   console.log(`agenttrace — inspect LLM + tool traces
 
 Usage:
+  agenttrace [file.jsonl] [--port 3333]
   agenttrace view [file.jsonl] [--port 3333]
   agenttrace collect [--port 3333]
   agenttrace parse <file.jsonl>
@@ -64,7 +65,13 @@ function main() {
     return;
   }
   const root = findRoot(process.cwd());
-  const command = rest[0] ?? "view";
+  const known = new Set(["view", "collect", "parse", "help"]);
+  let command = rest[0] ?? "view";
+  let fileArg = rest[1];
+  if (rest[0] && !known.has(rest[0])) {
+    command = "view";
+    fileArg = rest[0];
+  }
   const port = String(flags.port ?? "3333");
 
   if (command === "parse") {
@@ -85,7 +92,7 @@ function main() {
   }
 
   if (command === "view" || command === "collect") {
-    const file = command === "view" ? rest[1] : undefined;
+    const file = command === "view" ? fileArg : undefined;
     if (file && !existsSync(file)) {
       console.error(`file not found: ${file}`);
       process.exit(1);

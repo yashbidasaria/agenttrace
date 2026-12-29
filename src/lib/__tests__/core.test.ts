@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { estimateUsd, formatUsd } from "../cost";
-import { nestSpans, summarizeTrace } from "../nest";
+import { filterWithAncestors, flattenNested, nestSpans, summarizeTrace } from "../nest";
 import { parseTraceText } from "../parse";
 
 const sample = `
@@ -43,7 +43,23 @@ describe("nestSpans", () => {
   });
 });
 
+describe("filterWithAncestors", () => {
+  it("keeps parents of matching children", () => {
+    const parsed = parseTraceText(sample);
+    const rows = flattenNested(nestSpans(parsed.spans));
+    const visible = filterWithAncestors(rows, (row) => row.kind === "tool");
+    expect(visible.map((r) => r.id)).toEqual(["root", "tool"]);
+    expect(visible.find((r) => r.id === "tool")?.depth).toBe(1);
+  });
+});
+
 describe("summarizeTrace", () => {
+  it("handles an empty span list", () => {
+    const summary = summarizeTrace("empty", []);
+    expect(summary.spanCount).toBe(0);
+    expect(summary.durationMs).toBe(0);
+  });
+
   it("rolls up tokens and errors", () => {
     const parsed = parseTraceText(sample);
     const summary = summarizeTrace("t1", parsed.spans);

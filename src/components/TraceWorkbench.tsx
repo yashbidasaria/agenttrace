@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatDuration, formatTokens, formatUsd } from "@/lib/cost";
-import { flattenNested, nestSpans, summarizeTrace } from "@/lib/nest";
+import { filterWithAncestors, flattenNested, nestSpans, summarizeTrace } from "@/lib/nest";
 import { parseTraceText } from "@/lib/parse";
 import type { NestedSpan, Span, TraceSummary } from "@/lib/types";
 
@@ -26,10 +26,17 @@ const KIND_TEXT: Record<string, string> = {
 
 type Filter = "all" | "llm" | "tool" | "error";
 
-export function TraceWorkbench() {
-  const [spans, setSpans] = useState<Span[]>([]);
-  const [source, setSource] = useState("sample");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+export function TraceWorkbench({
+  initialSpans = [],
+  initialSource = "sample",
+}: {
+  initialSpans?: Span[];
+  initialSource?: string;
+}) {
+  const [spans, setSpans] = useState<Span[]>(initialSpans);
+  const [source, setSource] = useState(initialSource);
+  const [selectedId, setSelectedId] = useState<string | null>(initialSpans[0]?.id ?? null);
+  const [activeTraceId, setActiveTraceId] = useState<string | null>(initialSpans[0]?.traceId ?? null);
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   const [live, setLive] = useState(false);
@@ -40,6 +47,7 @@ export function TraceWorkbench() {
     setSpans(next);
     setSource(nextSource);
     setSelectedId(next[0]?.id ?? null);
+    setActiveTraceId(next[0]?.traceId ?? null);
     setError(next.length ? null : "No spans in this file.");
   }, []);
 
@@ -53,10 +61,6 @@ export function TraceWorkbench() {
       setError(err instanceof Error ? err.message : "failed to load traces");
     }
   }, [loadSpans]);
-
-  useEffect(() => {
-    void loadFromServer();
-  }, [loadFromServer]);
 
   useEffect(() => {
     if (!live) return;
@@ -75,15 +79,17 @@ export function TraceWorkbench() {
     return Object.entries(grouped).map(([id, list]) => summarizeTrace(id, list));
   }, [spans]);
 
-  const activeTraceId = traces[0]?.traceId;
+  const selectedTraceId = activeTraceId && traces.some((t) => t.traceId === activeTraceId)
+    ? activeTraceId
+    : traces[0]?.traceId;
   const activeSpans = useMemo(
-    () => spans.filter((s) => s.traceId === activeTraceId),
-    [spans, activeTraceId],
+    () => spans.filter((s) => s.traceId === selectedTraceId),
+    [spans, selectedTraceId],
   );
-  const summary: TraceSummary | undefined = traces[0];
+  const summary: TraceSummary | undefined = traces.find((t) => t.traceId === selectedTraceId) ?? traces[0];
   const rows = useMemo(() => flattenNested(nestSpans(activeSpans)), [activeSpans]);
   const visible = useMemo(() => {
-    return rows.filter((row) => {
+    return filterWithAncestors(rows, (row) => {
       if (filter === "llm" && row.kind !== "llm") return false;
       if (filter === "tool" && row.kind !== "tool") return false;
       if (filter === "error" && row.status !== "error") return false;
@@ -167,6 +173,19 @@ export function TraceWorkbench() {
 
       <div className="flex items-center gap-3 border-b border-white/10 px-5 py-2 text-xs text-zinc-400">
         <span className="truncate font-mono">source {source}</span>
+        {traces.length > 1 ? (
+          <select
+            className="rounded-md border border-white/10 bg-white/5 px-2 py-1 text-zinc-200"
+            value={selectedTraceId ?? ""}
+            onChange={(e) => setActiveTraceId(e.target.value)}
+          >
+            {traces.map((t) => (
+              <option key={t.traceId} value={t.traceId}>
+                {t.name} ({t.spanCount})
+              </option>
+            ))}
+          </select>
+        ) : null}
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -292,6 +311,12 @@ function SpanDetail({ span }: { span?: Span }) {
           <>
             <dt className="text-zinc-500">prompt</dt>
             <dd className="font-mono text-xs">{attrs.promptHash}</dd>
+          </>
+        ) : null}
+        {attrs.responseHash ? (
+          <>
+            <dt className="text-zinc-500">response</dt>
+            <dd className="font-mono text-xs">{attrs.responseHash}</dd>
           </>
         ) : null}
       </dl>

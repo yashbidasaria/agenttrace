@@ -38,7 +38,40 @@ export function flattenNested(roots: NestedSpan[]): NestedSpan[] {
   return out;
 }
 
+export function filterWithAncestors(
+  rows: NestedSpan[],
+  predicate: (row: NestedSpan) => boolean,
+): NestedSpan[] {
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const keep = new Set<string>();
+  for (const row of rows) {
+    if (!predicate(row)) continue;
+    keep.add(row.id);
+    let parentId = row.parentId;
+    while (parentId) {
+      keep.add(parentId);
+      parentId = byId.get(parentId)?.parentId ?? null;
+    }
+  }
+  return rows.filter((row) => keep.has(row.id));
+}
+
 export function summarizeTrace(traceId: string, spans: Span[]): TraceSummary {
+  if (spans.length === 0) {
+    return {
+      traceId,
+      name: traceId,
+      spanCount: 0,
+      startTime: 0,
+      endTime: 0,
+      durationMs: 0,
+      tokensIn: 0,
+      tokensOut: 0,
+      usd: 0,
+      errors: 0,
+      models: [],
+    };
+  }
   const startTime = Math.min(...spans.map((s) => s.startTime));
   const endTime = Math.max(...spans.map((s) => s.endTime));
   const models = [

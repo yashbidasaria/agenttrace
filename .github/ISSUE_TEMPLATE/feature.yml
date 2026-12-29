@@ -1,0 +1,10 @@
+name: Feature
+description: Request a capability
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What do you want
+    validations:
+      required: true

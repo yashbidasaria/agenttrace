@@ -1,31 +1,34 @@
 # Agenttrace
 
+[![CI](https://github.com/yashbidasaria/agenttrace/actions/workflows/ci.yml/badge.svg)](https://github.com/yashbidasaria/agenttrace/actions/workflows/ci.yml)
+![license](https://img.shields.io/badge/license-MIT-lightgrey)
+
 Waterfall traces for tool-using agents. Inspect model calls, tool args, retries, tokens, and cost from a JSONL file — or live-ingest over HTTP. No LangSmith account.
 
-![status](https://img.shields.io/badge/status-v0.1-cyan) ![license](https://img.shields.io/badge/license-MIT-lightgrey)
-
-## Why this exists
-
-Agent runs fail in the gaps between "the model said" and "the tool did." Agenttrace is a local, open-source viewer for that gap: a nested waterfall you can `npx` against a file, with a tiny collector for live runs.
+![Agenttrace waterfall](docs/screenshot.png)
 
 ## Quick start
+
+Node 24+.
 
 ```bash
 git clone https://github.com/yashbidasaria/agenttrace
 cd agenttrace
-nvm use 24   # or Node 24+
+nvm use
 npm install
 npm test
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000). The sample support-agent trace loads automatically.
+Open [http://127.0.0.1:3333](http://127.0.0.1:3333). The sample support-agent trace loads automatically.
 
 ```bash
-npx tsx src/cli.ts view traces/sample-support-agent.jsonl --port 3333
+npx tsx src/cli.ts traces/sample-support-agent.jsonl --port 3333
 # POST live spans:
-# curl -X POST http://127.0.0.1:3333/api/v1/ingest --data-binary @run.jsonl
+curl -X POST http://127.0.0.1:3333/api/v1/ingest --data-binary @traces/sample-support-agent.jsonl
 ```
+
+From a clone, `npx tsx src/cli.ts ./run.jsonl` is the one-liner. `view` / `collect` / `parse` still work.
 
 ## Span format (JSONL)
 
@@ -55,7 +58,7 @@ flowchart LR
 
 - `src/lib` — parse, nest, cost (unit tested, no React)
 - `src/app` — UI + ingest API
-- `src/cli.ts` — `view` / `collect` / `parse`
+- `src/cli.ts` — view a file, collect live spans, or parse
 
 ## Tests
 
