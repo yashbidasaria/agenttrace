@@ -1,36 +1,68 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Agenttrace
 
-## Getting Started
+Waterfall traces for tool-using agents. Inspect model calls, tool args, retries, tokens, and cost from a JSONL file — or live-ingest over HTTP. No LangSmith account.
 
-First, run the development server:
+![status](https://img.shields.io/badge/status-v0.1-cyan) ![license](https://img.shields.io/badge/license-MIT-lightgrey)
+
+## Why this exists
+
+Agent runs fail in the gaps between "the model said" and "the tool did." Agenttrace is a local, open-source viewer for that gap: a nested waterfall you can `npx` against a file, with a tiny collector for live runs.
+
+## Quick start
 
 ```bash
+git clone https://github.com/yashbidasaria/agenttrace
+cd agenttrace
+nvm use 24   # or Node 24+
+npm install
+npm test
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000). The sample support-agent trace loads automatically.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```bash
+npx tsx src/cli.ts view traces/sample-support-agent.jsonl --port 3333
+# POST live spans:
+# curl -X POST http://127.0.0.1:3333/api/v1/ingest --data-binary @run.jsonl
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Span format (JSONL)
 
-## Learn More
+One JSON object per line:
 
-To learn more about Next.js, take a look at the following resources:
+```json
+{"id":"sp_llm","traceId":"trc_1","parentId":"sp_run","name":"llm.plan","kind":"llm","startTime":1735488000120,"endTime":1735488001400,"status":"ok","model":"gpt-4.1","tokensIn":842,"tokensOut":196}
+```
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+| field | notes |
+| --- | --- |
+| `kind` | `agent` \| `llm` \| `tool` \| `chain` \| `retriever` \| `embedding` |
+| `startTime` / `endTime` | epoch ms or ISO-8601 |
+| `tokensIn` / `tokensOut` / `usd` | if `usd` is omitted, cost is estimated from the model |
+| `args` / `output` / `error` | shown in the detail pane |
+| aliases | `trace_id`, `parent_id`, `tool_name`, `prompt_tokens` also work |
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Architecture
 
-## Deploy on Vercel
+```mermaid
+flowchart LR
+  jsonl[JSONL file] --> parse[parse + cost]
+  http[POST /api/v1/ingest] --> parse
+  parse --> store[in-memory store]
+  store --> ui[Next.js waterfall]
+```
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+- `src/lib` — parse, nest, cost (unit tested, no React)
+- `src/app` — UI + ingest API
+- `src/cli.ts` — `view` / `collect` / `parse`
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Tests
+
+```bash
+npm test
+```
+
+## License
+
+MIT
