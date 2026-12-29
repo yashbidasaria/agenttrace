@@ -32,6 +32,73 @@ From a clone, `npx tsx src/cli.ts ./run.jsonl` is the one-liner. `view` / `colle
 
 The `agenttrace` bin is meant to be run from this repo (`npx agenttrace` after `npm install` here). It is not a standalone global tool yet.
 
+## Instrument an agent
+
+JSONL **files** are for local demos. In production, emit spans through a `TraceSink` — stdout or batched HTTP, not a sync append per span.
+
+```bash
+npx tsx examples/support-agent.ts                         # file (demo)
+AGENTTRACE_SINK=stdout npx tsx examples/support-agent.ts  # prod-shaped logs
+npx tsx src/cli.ts traces/example-run.jsonl
+```
+
+```ts
+import { batchSink, httpIngest, stdoutSink, Tracer } from "./src/lib";
+
+const tracer = new Tracer({
+  traceId: "trc_1",
+  sink: stdoutSink(), // or batchSink(httpIngest(url), { max: 32, intervalMs: 200 })
+});
+
+await tracer.span("agent.run", { kind: "agent" }, async (run) => {
+  await run.span("llm.plan", { kind: "llm", model: "gpt-4.1", prompt: "Triage this ticket." }, async (span) => {
+    const reply = await llm.chat(...); // your model call
+    span.set({ tokensIn: reply.tokensIn, tokensOut: reply.tokensOut, output: reply.text });
+  });
+});
+await tracer.flush();
+```
+
+### Sinks (what to use instead of files)
+
+| Sink | I/O | Use when |
+| --- | --- | --- |
+| `stdoutSink()` | one write to stdout | **Production default.** Your log pipeline (CloudWatch, Loki, Datadog, Vector) already ships JSON lines. |
+| `batchSink(httpIngest(url))` | one HTTP POST per batch | A collector or `agenttrace collect` is running. Batches so you do not POST every span. |
+| `memorySink()` | none | Tests, short CLI jobs, then flush once. |
+| `jsonlFile(path)` | async append | Local replay only. |
+| custom `{ write }` | yours | OTLP, Redis/NATS/Kafka, SQLite — see below. Not built in. |
+
+Do **not** `appendFileSync` per span in prod. If you need a file at all, wrap `jsonlFile` in `batchSink` and `flush()` on shutdown.
+
+### Plug in yourself (`{ write }`)
+
+`Tracer` only needs a sink. Anything with `write(record)` works; wrap it in `batchSink` if the backend is remote.
+
+```ts
+import type { TraceSink } from "./src/lib";
+
+const sink: TraceSink = {
+  async write(record) {
+    // send `record` wherever you already store telemetry
+  },
+};
+```
+
+These are the usual backends. Agenttrace does **not** ship clients for them — you wire the one you already run.
+
+**OTLP/HTTP → Grafana Tempo, Honeycomb, Jaeger**
+
+Map each Agenttrace record to an OTLP span and POST `/v1/traces`. Our `id` / `traceId` / `parentId` are strings (`sp_plan`, `trc_1`); OTLP wants 16-byte (span) and 32-byte (trace) hex, so hash the strings (e.g. SHA-256, take 16/32 hex chars) and keep the original ids in attributes (`agenttrace.id`). `startTime`/`endTime` are epoch ms → Unix nano (`ms * 1e6`). Put `kind`, `model`, `tokensIn` / `tokensOut` on span attributes. Wrap with `batchSink` so you do not POST every span.
+
+**Redis Stream / NATS / Kafka**
+
+If you already have a bus, `XADD` / `publish` / `send` the JSON record (or a batch from `writeMany`). Consumers can write to Agenttrace ingest, object storage, or a warehouse. Use this when traces must fan out to more than one system.
+
+**SQLite**
+
+Only if you need a **local, queryable** store and no collector. One row per span (`trace_id`, `id`, `parent_id`, `name`, `kind`, `start_ms`, `end_ms`, `payload JSON`). Better than JSONL files for `SELECT` / cost rollups on a single box; still not a substitute for stdout or OTLP in a real fleet.
+
 ## Span format (JSONL)
 
 One JSON object per line:
@@ -54,13 +121,19 @@ Parse warnings (missing timestamps, bad lines) show in the workbench, not only t
 
 ```mermaid
 flowchart LR
-  jsonl[JSONL file] --> parse[parse + cost]
-  http[POST /api/v1/ingest] --> parse
+  agent[agent Tracer] --> sink[sink]
+  sink --> stdout[stdout logs]
+  sink --> http[batched HTTP ingest]
+  sink --> file[JSONL file demo]
+  stdout --> parse[parse + cost]
+  http --> parse
+  file --> parse
   parse --> store[in-memory store]
   store --> ui[Next.js waterfall]
 ```
 
-- `src/lib` — parse, nest, cost (unit tested, no React)
+- `src/lib` — parse, nest, cost, `Tracer` (unit tested, no React)
+- `examples/support-agent.ts` — fake support agent that writes `traces/example-run.jsonl`
 - `src/app` — UI + ingest API (request-time; shares the in-memory store)
 - `src/cli.ts` — view a file, collect live spans, or parse
 
