@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { TraceSink } from "./sinks";
 import type { SpanKind, SpanStatus } from "./types";
 
@@ -6,7 +7,7 @@ export { batchSink, httpIngest, jsonlFile, memorySink, stdoutSink } from "./sink
 
 export type SpanInit = {
   id?: string;
-  kind: SpanKind;
+  kind?: SpanKind;
   parentId?: string | null;
   model?: string;
   provider?: string;
@@ -28,6 +29,24 @@ export type SpanUpdate = {
   model?: string;
 };
 
+export type SpanFn<T> = (span: ActiveSpan) => Promise<T> | T;
+
+type AlsStore = { tracer: Tracer; parentId: string };
+const als = new AsyncLocalStorage<AlsStore>();
+
+function splitArgs<T>(
+  initOrFn: SpanInit | SpanFn<T>,
+  maybeFn?: SpanFn<T>,
+): { init: SpanInit; fn: SpanFn<T> } {
+  if (typeof initOrFn === "function") return { init: {}, fn: initOrFn };
+  if (!maybeFn) throw new Error("span callback required");
+  return { init: initOrFn, fn: maybeFn };
+}
+
+function qualify(kind: SpanKind, name: string): string {
+  return name.includes(".") ? name : `${kind}.${name}`;
+}
+
 export class Tracer {
   readonly traceId: string;
   private seq = 0;
@@ -38,14 +57,38 @@ export class Tracer {
     this.sink = opts.sink;
   }
 
-  async span<T>(name: string, init: SpanInit, fn: (span: ActiveSpan) => Promise<T> | T): Promise<T> {
+  /**
+   * Wrap an agent function. Calling it starts `agent.run` (or `name`) and
+   * parents any `llm` / `tool` spans opened inside — no `run.span` threading.
+   */
+  agent<A extends unknown[], R>(fn: (...args: A) => Promise<R> | R): (...args: A) => Promise<R>;
+  agent<A extends unknown[], R>(
+    name: string,
+    fn: (...args: A) => Promise<R> | R,
+  ): (...args: A) => Promise<R>;
+  agent<A extends unknown[], R>(
+    nameOrFn: string | ((...args: A) => Promise<R> | R),
+    maybeFn?: (...args: A) => Promise<R> | R,
+  ): (...args: A) => Promise<R> {
+    const name = typeof nameOrFn === "string" ? nameOrFn : "run";
+    const fn = typeof nameOrFn === "function" ? nameOrFn : maybeFn!;
+    return (...args: A) => this.span(name, { kind: "agent" }, () => fn(...args));
+  }
+
+  span<T>(name: string, fn: SpanFn<T>): Promise<T>;
+  span<T>(name: string, init: SpanInit, fn: SpanFn<T>): Promise<T>;
+  async span<T>(name: string, initOrFn: SpanInit | SpanFn<T>, maybeFn?: SpanFn<T>): Promise<T> {
+    const { init, fn } = splitArgs(initOrFn, maybeFn);
+    const kind: SpanKind = init.kind ?? "chain";
     const id = init.id ?? `sp_${++this.seq}`;
+    const parentId =
+      init.parentId !== undefined ? init.parentId : (als.getStore()?.parentId ?? null);
     const record: Record<string, unknown> = {
       id,
       traceId: this.traceId,
-      parentId: init.parentId ?? null,
-      name,
-      kind: init.kind,
+      parentId,
+      name: qualify(kind, name),
+      kind,
       startTime: Date.now(),
       status: "ok",
     };
@@ -56,18 +99,41 @@ export class Tracer {
     if (init.prompt !== undefined) record.prompt = init.prompt;
 
     const active = new ActiveSpan(this, record);
-    try {
-      const result = await fn(active);
-      if (record.endTime === undefined) record.endTime = Date.now();
-      await this.sink.write(record);
-      return result;
-    } catch (err) {
-      record.status = "error";
-      record.error = err instanceof Error ? err.message : String(err);
-      record.endTime = Date.now();
-      await this.sink.write(record);
-      throw err;
-    }
+    return als.run({ tracer: this, parentId: id }, async () => {
+      try {
+        const result = await fn(active);
+        if (record.endTime === undefined) record.endTime = Date.now();
+        await this.sink.write(record);
+        return result;
+      } catch (err) {
+        record.status = "error";
+        record.error = err instanceof Error ? err.message : String(err);
+        record.endTime = Date.now();
+        await this.sink.write(record);
+        throw err;
+      }
+    });
+  }
+
+  llm<T>(name: string, fn: SpanFn<T>): Promise<T>;
+  llm<T>(name: string, init: SpanInit, fn: SpanFn<T>): Promise<T>;
+  llm<T>(name: string, initOrFn: SpanInit | SpanFn<T>, maybeFn?: SpanFn<T>): Promise<T> {
+    const { init, fn } = splitArgs(initOrFn, maybeFn);
+    return this.span(name, { ...init, kind: "llm" }, fn);
+  }
+
+  tool<T>(name: string, fn: SpanFn<T>): Promise<T>;
+  tool<T>(name: string, init: SpanInit, fn: SpanFn<T>): Promise<T>;
+  tool<T>(name: string, initOrFn: SpanInit | SpanFn<T>, maybeFn?: SpanFn<T>): Promise<T> {
+    const { init, fn } = splitArgs(initOrFn, maybeFn);
+    return this.span(name, { ...init, kind: "tool", toolName: init.toolName ?? name }, fn);
+  }
+
+  retriever<T>(name: string, fn: SpanFn<T>): Promise<T>;
+  retriever<T>(name: string, init: SpanInit, fn: SpanFn<T>): Promise<T>;
+  retriever<T>(name: string, initOrFn: SpanInit | SpanFn<T>, maybeFn?: SpanFn<T>): Promise<T> {
+    const { init, fn } = splitArgs(initOrFn, maybeFn);
+    return this.span(name, { ...init, kind: "retriever" }, fn);
   }
 
   async flush(): Promise<void> {
@@ -98,7 +164,10 @@ export class ActiveSpan {
     if (update.model !== undefined) this.record.model = update.model;
   }
 
-  async span<T>(name: string, init: SpanInit, fn: (span: ActiveSpan) => Promise<T> | T): Promise<T> {
+  span<T>(name: string, fn: SpanFn<T>): Promise<T>;
+  span<T>(name: string, init: SpanInit, fn: SpanFn<T>): Promise<T>;
+  span<T>(name: string, initOrFn: SpanInit | SpanFn<T>, maybeFn?: SpanFn<T>): Promise<T> {
+    const { init, fn } = splitArgs(initOrFn, maybeFn);
     return this.tracer.span(name, { ...init, parentId: init.parentId ?? this.id }, fn);
   }
 }

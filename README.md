@@ -43,21 +43,25 @@ npx tsx src/cli.ts traces/example-run.jsonl
 ```
 
 ```ts
-import { batchSink, httpIngest, stdoutSink, Tracer } from "./src/lib";
+import { stdoutSink, Tracer } from "./src/lib";
 
-const tracer = new Tracer({
-  traceId: "trc_1",
-  sink: stdoutSink(), // or batchSink(httpIngest(url), { max: 32, intervalMs: 200 })
-});
+const tracer = new Tracer({ traceId: "trc_1", sink: stdoutSink() });
 
-await tracer.span("agent.run", { kind: "agent" }, async (run) => {
-  await run.span("llm.plan", { kind: "llm", model: "gpt-4.1", prompt: "Triage this ticket." }, async (span) => {
-    const reply = await llm.chat(...); // your model call
-    span.set({ tokensIn: reply.tokensIn, tokensOut: reply.tokensOut, output: reply.text });
+const handleTicket = tracer.agent(async (question: string) => {
+  await tracer.llm("plan", { model: "gpt-4.1", prompt: question }, async (s) => {
+    const reply = await llm.chat(...);
+    s.set({ tokensIn: reply.tokensIn, tokensOut: reply.tokensOut, output: reply.text });
+  });
+  await tracer.tool("search_docs", { args: { query: "refunds" } }, async (s) => {
+    s.set({ output: await search("refunds") });
   });
 });
+
+await handleTicket("What is the refund window?"); // starts agent.run, nests llm/tool
 await tracer.flush();
 ```
+
+`tracer.agent(fn)` is the setup. The root span starts when you **call** the wrapped function. `tracer.llm` / `tracer.tool` pick up the parent from async context — you do not pass `run` around. Names are qualified (`plan` → `llm.plan`).
 
 ### Sinks (what to use instead of files)
 

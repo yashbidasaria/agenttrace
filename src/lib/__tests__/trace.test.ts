@@ -62,4 +62,25 @@ describe("Tracer", () => {
     expect(buf.split("\n").filter(Boolean)).toHaveLength(1);
     expect(JSON.parse(buf).name).toBe("agent.run");
   });
+
+  it("starts a root span when the wrapped agent is called", async () => {
+    const mem = memorySink();
+    const tracer = new Tracer({ traceId: "t", sink: mem });
+    const handle = tracer.agent(async (q: string) => {
+      await tracer.llm("plan", async (s) => {
+        s.set({ output: q });
+      });
+      await tracer.tool("search_docs", { args: { q } }, async (s) => {
+        s.set({ output: 1 });
+      });
+      return "ok";
+    });
+    expect(mem.records()).toHaveLength(0);
+    await expect(handle("hi")).resolves.toBe("ok");
+    const names = mem.records().map((r) => r.name);
+    expect(names.sort()).toEqual(["agent.run", "llm.plan", "tool.search_docs"]);
+    const root = mem.records().find((r) => r.name === "agent.run");
+    const llm = mem.records().find((r) => r.name === "llm.plan");
+    expect(llm?.parentId).toBe(root?.id);
+  });
 });

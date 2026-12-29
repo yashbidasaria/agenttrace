@@ -1,9 +1,10 @@
 /**
- * Tiny support agent. No API keys — tools and model calls are faked.
+ * Tiny support agent. Wrap once with tracer.agent — the root span starts
+ * when you call handleTicket(), and llm/tool spans nest automatically.
  *
- *   npx tsx examples/support-agent.ts                  # JSONL file (local demo)
+ *   npx tsx examples/support-agent.ts
  *   AGENTTRACE_SINK=stdout npx tsx examples/support-agent.ts
- *   AGENTTRACE_SINK=http npx tsx examples/support-agent.ts   # needs: npx tsx src/cli.ts collect
+ *   AGENTTRACE_SINK=http npx tsx examples/support-agent.ts
  *   npx tsx src/cli.ts traces/example-run.jsonl
  */
 import path from "node:path";
@@ -38,104 +39,63 @@ async function main() {
     sink,
   });
 
-  const ticket = "4812";
-  const question = "What is the refund window on the enterprise plan?";
-
-  await tracer.span("agent.run", { kind: "agent" }, async (run) => {
-    const next = await run.span(
-      "llm.plan",
-      { kind: "llm", model: "gpt-4.1", provider: "openai", prompt: `Triage: ${question}` },
-      async (span) => {
+  const handleTicket = tracer.agent(async (ticket: string, question: string) => {
+    const next = await tracer.llm(
+      "plan",
+      { model: "gpt-4.1", provider: "openai", prompt: `Triage: ${question}` },
+      async (s) => {
         await sleep(80);
-        span.set({
-          tokensIn: 842,
-          tokensOut: 196,
-          output: "Search docs, then fetch ticket 4812.",
-        });
+        s.set({ tokensIn: 842, tokensOut: 196, output: "Search docs, then fetch ticket 4812." });
         return "search_docs";
       },
     );
 
     if (next === "search_docs") {
-      await run.span(
-        "tool.search_docs",
-        {
-          kind: "tool",
-          toolName: "search_docs",
-          args: { query: "refund window enterprise plan", k: 4 },
-        },
-        async (span) => {
-          await span.span(
-            "retriever.embed_query",
-            { kind: "retriever", model: "text-embedding-3-small" },
-            async (embed) => {
-              await sleep(40);
-              embed.set({ tokensIn: 28, tokensOut: 0 });
-            },
-          );
+      await tracer.tool("search_docs", { args: { query: "refund window enterprise plan", k: 4 } }, async (s) => {
+        await tracer.retriever("embed_query", { model: "text-embedding-3-small" }, async (embed) => {
           await sleep(40);
-          span.set({ output: { hits: 4, top: "refunds.md#windows" } });
-        },
-      );
+          embed.set({ tokensIn: 28, tokensOut: 0 });
+        });
+        await sleep(40);
+        s.set({ output: { hits: 4, top: "refunds.md#windows" } });
+      });
     }
 
-    await run.span(
-      "llm.reason",
-      { kind: "llm", model: "gpt-4.1", provider: "openai", prompt: "Given docs, decide next tool." },
-      async (span) => {
-        await sleep(70);
-        span.set({ tokensIn: 2104, tokensOut: 312, output: `Call get_ticket(${ticket}).` });
-      },
-    );
+    await tracer.llm("reason", { model: "gpt-4.1", provider: "openai", prompt: "Given docs, decide next tool." }, async (s) => {
+      await sleep(70);
+      s.set({ tokensIn: 2104, tokensOut: 312, output: `Call get_ticket(${ticket}).` });
+    });
 
     try {
-      await run.span(
-        "tool.get_ticket",
-        { kind: "tool", toolName: "get_ticket", args: { id: ticket } },
-        async () => {
-          await sleep(30);
-          throw new Error("upstream 429: rate limited");
-        },
-      );
+      await tracer.tool("get_ticket", { args: { id: ticket } }, async () => {
+        await sleep(30);
+        throw new Error("upstream 429: rate limited");
+      });
     } catch {
-      await run.span(
-        "tool.get_ticket",
-        { kind: "tool", toolName: "get_ticket", args: { id: ticket, retry: 1 } },
-        async (span) => {
-          await sleep(40);
-          span.set({
-            output: { id: ticket, plan: "enterprise", opened_at: "2026-12-12" },
-          });
-        },
-      );
+      await tracer.tool("get_ticket", { args: { id: ticket, retry: 1 } }, async (s) => {
+        await sleep(40);
+        s.set({ output: { id: ticket, plan: "enterprise", opened_at: "2026-12-12" } });
+      });
     }
 
-    const draft = await run.span(
-      "llm.draft_reply",
-      {
-        kind: "llm",
-        model: "claude-sonnet-4.5",
-        provider: "anthropic",
-        prompt: "Draft a refund-policy reply.",
-      },
-      async (span) => {
+    const draft = await tracer.llm(
+      "draft_reply",
+      { model: "claude-sonnet-4.5", provider: "anthropic", prompt: "Draft a refund-policy reply." },
+      async (s) => {
         await sleep(90);
         const text = "Enterprise refunds are 30 days from invoice.";
-        span.set({ tokensIn: 3402, tokensOut: 518, output: text });
+        s.set({ tokensIn: 3402, tokensOut: 518, output: text });
         return text;
       },
     );
 
-    await run.span(
-      "tool.send_draft",
-      { kind: "tool", toolName: "send_draft", args: { ticket, visibility: "private" } },
-      async (span) => {
-        await sleep(25);
-        span.set({ output: { draft_id: "dr_9f2", preview: draft } });
-      },
-    );
+    await tracer.tool("send_draft", { args: { ticket, visibility: "private" } }, async (s) => {
+      await sleep(25);
+      s.set({ output: { draft_id: "dr_9f2", preview: draft } });
+    });
   });
 
+  await handleTicket("4812", "What is the refund window on the enterprise plan?");
   await tracer.flush();
   console.log(`sink ${note}`);
   if ((process.env.AGENTTRACE_SINK ?? "file") === "file") {
