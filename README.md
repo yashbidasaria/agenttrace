@@ -121,6 +121,158 @@ One JSON object per line:
 
 Parse warnings (missing timestamps, bad lines) show in the workbench, not only the CLI.
 
+## Frameworks (Vercel AI SDK, LangGraph.js)
+
+No official plugins. Agenttrace is TypeScript. **Do not** wrap only `graph.invoke` / `generateText` — that is one span for the whole run. You need a hook on each model call and each tool.
+
+Two styles that work today:
+
+1. **Wrap** your functions with `tracer.agent` / `tracer.llm` / `tracer.tool` (and AI SDK `wrapLanguageModel` / tool `execute`).
+2. **Callbacks** (LangChain/LangGraph) that `sink.write` a finished span on `*End` — `tracer.span()` is start+end in one `await`, so it does not match split start/end callbacks.
+
+AI SDK v7 and Mastra can emit **OpenTelemetry**. Agenttrace does **not** ingest OTLP yet, so those native pipelines do not show up in the waterfall until we add an OTLP receiver (or you translate OTEL spans to JSONL yourself).
+
+### Vercel AI SDK
+
+Hooks: `generateText` / `streamText` / `ToolLoopAgent`, tool `execute`, `wrapLanguageModel` middleware.
+
+**What to wrap**
+
+| Piece | API | Agenttrace |
+| --- | --- | --- |
+| Whole request | your handler | `tracer.agent(...)` |
+| Each model call | `wrapLanguageModel({ middleware: { wrapGenerate, wrapStream } })` | `tracer.llm` |
+| Each tool | `tool({ execute })` | `tracer.tool` |
+
+```ts
+import { generateText, tool, wrapLanguageModel } from "ai";
+import { stdoutSink, Tracer } from "./src/lib";
+
+const tracer = new Tracer({ sink: stdoutSink() });
+
+const model = wrapLanguageModel({
+  model: yourModel,
+  middleware: {
+    wrapGenerate: async ({ doGenerate, params }) =>
+      tracer.llm("generate", { model: String(params.modelId ?? "unknown") }, async (s) => {
+        const result = await doGenerate();
+        s.set({
+          prompt: params.prompt,
+          output: result.text,
+          tokensIn: result.usage?.inputTokens,
+          tokensOut: result.usage?.outputTokens,
+        });
+        return result;
+      }),
+  },
+});
+
+const search = tool({
+  description: "Search docs",
+  execute: async (args) =>
+    tracer.tool("search_docs", { args }, async (s) => {
+      const out = await searchDocs(args);
+      s.set({ output: out });
+      return out;
+    }),
+});
+
+const answer = tracer.agent(async (question: string) => {
+  const { text } = await generateText({ model, prompt: question, tools: { search } });
+  return text;
+});
+
+await answer("What is the refund window?");
+await tracer.flush();
+```
+
+If you only wrap `generateText` in `tracer.llm`, tool steps inside the SDK loop are **not** spans. Wrap `execute` (and the model middleware) so the waterfall has both.
+
+`streamText` / `ToolLoopAgent`: same pattern; use `wrapStream` as well as `wrapGenerate`. Set `telemetry: { functionId: "support-agent" }` if you also use `@ai-sdk/otel` for another backend — that does not feed Agenttrace until OTLP ingest exists.
+
+### LangChain.js / LangGraph.js
+
+Hook: `callbacks` on `invoke` / `stream`, or `graph.withConfig({ callbacks })`. `createAgent` from `langchain` is the same callback bus.
+
+LangChain gives you **split** events (`handleLLMStart` then later `handleLLMEnd`) plus `runId` / `parentRunId`. Record start time on Start, `sink.write` on End. Parent tree = `parentRunId`.
+
+```ts
+import { BaseCallbackHandler } from "@langchain/core/callbacks/base";
+import type { TraceSink } from "./src/lib";
+
+class AgenttraceHandler extends BaseCallbackHandler {
+  name = "agenttrace";
+  private starts = new Map<string, { name: string; kind: string; t: number; parent?: string }>();
+
+  constructor(private sink: TraceSink, private traceId: string) {
+    super();
+  }
+
+  async handleLLMStart(_llm, prompts, runId, parentRunId) {
+    this.starts.set(runId, { name: "llm.chat", kind: "llm", t: Date.now(), parent: parentRunId });
+  }
+
+  async handleLLMEnd(output, runId) {
+    const s = this.starts.get(runId);
+    if (!s) return;
+    const gen = output.generations?.[0]?.[0];
+    await this.sink.write({
+      id: runId,
+      traceId: this.traceId,
+      parentId: s.parent ?? null,
+      name: s.name,
+      kind: "llm",
+      startTime: s.t,
+      endTime: Date.now(),
+      status: "ok",
+      output: gen?.text,
+      tokensIn: output.llmOutput?.tokenUsage?.promptTokens,
+      tokensOut: output.llmOutput?.tokenUsage?.completionTokens,
+    });
+    this.starts.delete(runId);
+  }
+
+  async handleToolStart(tool, input, runId, parentRunId) {
+    this.starts.set(runId, {
+      name: `tool.${tool.name ?? "tool"}`,
+      kind: "tool",
+      t: Date.now(),
+      parent: parentRunId,
+    });
+  }
+
+  async handleToolEnd(output, runId) {
+    const s = this.starts.get(runId);
+    if (!s) return;
+    await this.sink.write({
+      id: runId,
+      traceId: this.traceId,
+      parentId: s.parent ?? null,
+      name: s.name,
+      kind: "tool",
+      startTime: s.t,
+      endTime: Date.now(),
+      status: "ok",
+      output,
+    });
+    this.starts.delete(runId);
+  }
+}
+
+await graph.invoke(input, { callbacks: [new AgenttraceHandler(sink, "trc_graph")] });
+// or: graph.withConfig({ callbacks: [handler] })
+```
+
+`createAgent` / compiled graph: pass the handler the same way on `agent.invoke({ messages }, { callbacks: [...] })`.
+
+In **serverless**, set `LANGCHAIN_CALLBACKS_BACKGROUND=false` or `await awaitAllCallbacks()` so the last spans flush before the isolate exits.
+
+Wrapping `tracer.agent(() => graph.invoke(input))` without this handler only records `agent.run`.
+
+### Other TS libraries (short)
+
+Mastra, OpenAI Agents (`@openai/agents`), LlamaIndex.TS, Genkit: wrap run + tool `execute`, or export OTEL → JSONL until we ingest OTLP. No plugins.
+
 ## Architecture
 
 ```mermaid
